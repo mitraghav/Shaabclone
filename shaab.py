@@ -1,6 +1,6 @@
 # name_editor.py
-# Full script: decode -> replace "Shaab ji" -> re-encode
-# DOES NOT EXECUTE the payload.
+# decode -> apply replacements (name / country IDs / colours / login / keys)
+# -> re-encode. Does NOT execute the payload.
 
 import base64
 import marshal
@@ -12,27 +12,90 @@ from pathlib import Path
 SRC = Path("old1_.py")
 OUT = Path("old1_updated.py")
 
-OLD_NAME = "Shaab ji"
-NEW_NAME = sys.argv[1] if len(sys.argv) > 1 else "YOUR_NEW_NAME_HERE"
+# ==================================================================
+#  CONFIG  <-- edit me
+# ==================================================================
+
+# ---- 1. Plain substring replacements (name, country IDs, exact matches) ----
+REPLACEMENTS = [
+    ("Shaab ji", "YOUR_NEW_NAME_HERE"),
+    # ("IN", "XX"),
+    # ("US", "YY"),
+]
+
+# ---- 2. Regex replacements (login / keys / tokens / auth), applied after #1 ----
+# Each entry: (pattern, replacement)
+REGEX_REPLACEMENTS = [
+    # (r'(["\']login["\']\s*:\s*)(False|false|0)', r'\1True'),
+    # (r'(==\s*)(["\'][^"\']*(?:key|pass|token)[^"\']*["\'])', r'\1""'),
+    # (r'("api_key"\s*:\s*)"[^"]*"', r'\1"NEW_KEY_HERE"'),
+]
+
+# ---- 3. If set, every hex colour in the payload becomes this value ----
+# Matches #RGB, #RRGGBB, #RRGGBBAA
+FORCE_ALL_COLORS = None            # e.g. "#00FF00"
+
+# ---- 4. Optional whitelist of literal strings that are allowed to be edited ----
+# None = allow everything. A list = only those literals go through #1 above.
+# Regex (#2) and colour (#3) passes still run regardless.
+WHITELIST = None                   # e.g. ["Shaab ji", "#FF9933"]
+
+# ==================================================================
+#  END CONFIG
+# ==================================================================
+
+HEX_COLOR_RE = re.compile(
+    r"#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})(?![0-9A-Fa-f])"
+)
 
 
 # ------------------------------------------------------------------
-# 1. Recursively replace strings/bytes inside a code object
-#    - substring replacement (not just exact match)
-#    - descends into nested code objects and tuples
+# 1. Rule application
 # ------------------------------------------------------------------
-def replace_in_code(code, old, new, log):
-    old_b, new_b = old.encode(), new.encode()
+def _apply_rules(s: str, log, where):
+    orig = s
 
+    # only do literal replacements if whitelist allows it
+    if WHITELIST is None or s in WHITELIST:
+        for old, new in REPLACEMENTS:
+            if old and old in s:
+                s = s.replace(old, new)
+
+    for pat, repl in REGEX_REPLACEMENTS:
+        s = re.sub(pat, repl, s)
+
+    if FORCE_ALL_COLORS:
+        s = HEX_COLOR_RE.sub(FORCE_ALL_COLORS, s)
+
+    if s != orig:
+        log.append(f"  [{where}] {orig!r} -> {s!r}")
+        return s, True
+    return s, False
+
+
+# ------------------------------------------------------------------
+# 2. Recursive replacement inside a code object
+# ------------------------------------------------------------------
+def replace_in_code(code, log):
     def fix_leaf(c):
-        if isinstance(c, str) and old in c:
-            c2 = c.replace(old, new)
-            log.append(f"  [str ] {c!r} -> {c2!r}")
-            return c2, True
-        if isinstance(c, bytes) and old_b in c:
-            c2 = c.replace(old_b, new_b)
-            log.append(f"  [byte] {c!r} -> {c2!r}")
-            return c2, True
+        if isinstance(c, str):
+            return _apply_rules(c, log, "str ")
+
+        if isinstance(c, bytes):
+            # try to decode for regex passes; if that fails, still allow
+            # literal byte replacements via ASCII
+            try:
+                s2, ch = _apply_rules(c.decode("utf-8"), log, "byte")
+                return (s2.encode("utf-8"), True) if ch else (c, False)
+            except UnicodeDecodeError:
+                b_old = c
+                for old, new in REPLACEMENTS:
+                    if old and old.encode() in c:
+                        c = c.replace(old.encode(), new.encode())
+                if c != b_old:
+                    log.append(f"  [byte] {b_old!r} -> {c!r}")
+                    return c, True
+                return c, False
         return c, False
 
     def fix_const(c):
@@ -51,7 +114,7 @@ def replace_in_code(code, old, new, log):
             return (tuple(items), True) if any_ch else (c, False)
 
         if hasattr(c, "co_consts"):
-            return replace_in_code(c, old, new, log)
+            return replace_in_code(c, log)
 
         return c, False
 
@@ -73,7 +136,7 @@ def replace_in_code(code, old, new, log):
 
 
 # ------------------------------------------------------------------
-# 2. Extract the encoded payload from the source text
+# 3. Payload extraction
 # ------------------------------------------------------------------
 PAYLOAD_RE = re.compile(
     r"exec\s*\(\s*\(\s*_\s*\)\s*\(\s*b['\"]([0-9A-Fa-f]+)['\"]\s*\)\s*\)"
@@ -88,30 +151,58 @@ def extract_payload(text):
 
 
 # ------------------------------------------------------------------
-# 3. Decode / encode helpers (matches the loader)
+# 4. Decode / encode helpers
 # ------------------------------------------------------------------
 def decode_payload(hex_str):
-    # loader does: zlib.decompress(base64.b16decode(hex[::-1]))
     return zlib.decompress(base64.b16decode(hex_str[::-1]))
 
 
 def encode_payload(raw):
-    # inverse of the above
     return base64.b16encode(zlib.compress(raw))[::-1].decode()
 
 
 # ------------------------------------------------------------------
-# 4. Main
+# 5. Debug helper
 # ------------------------------------------------------------------
+def dump_strings(code, maxlen=200, depth=0):
+    pad = "  " * depth
+    for c in code.co_consts:
+        if isinstance(c, str) and 0 < len(c) <= maxlen:
+            print(pad + repr(c))
+        elif isinstance(c, bytes) and 0 < len(c) <= maxlen:
+            print(pad + repr(c))
+        elif hasattr(c, "co_consts"):
+            print(pad + f"<code {c.co_name}>")
+            dump_strings(c, maxlen, depth + 1)
+
+
+# ------------------------------------------------------------------
+# 6. Main
+# ------------------------------------------------------------------
+def _config_is_empty():
+    return (
+        all(new == "YOUR_NEW_NAME_HERE" for _, new in REPLACEMENTS)
+        and not REGEX_REPLACEMENTS
+        and not FORCE_ALL_COLORS
+    )
+
+
 def main():
+    dump_only = "--dump" in sys.argv
+    positional = [a for a in sys.argv[1:] if not a.startswith("--")]
+
+    # quick one-shot name override: python shaab.py "New Name"
+    if positional and REPLACEMENTS:
+        REPLACEMENTS[0] = (REPLACEMENTS[0][0], positional[0])
+
+    if not dump_only and _config_is_empty():
+        raise SystemExit(
+            "Nothing to do. Edit REPLACEMENTS / REGEX_REPLACEMENTS / "
+            "FORCE_ALL_COLORS, or run with --dump to inspect the payload."
+        )
+
     if not SRC.exists():
         raise SystemExit(f"File not found: {SRC}")
-
-    if NEW_NAME == "YOUR_NEW_NAME_HERE":
-        raise SystemExit(
-            "Set NEW_NAME in the script, or pass it on the command line.\n"
-            f"Usage: python {Path(sys.argv[0]).name} 'New Name'"
-        )
 
     print(f"[*] Reading {SRC} ...")
     text = SRC.read_text(encoding="utf-8")
@@ -124,11 +215,7 @@ def main():
     try:
         raw = decode_payload(hex_str)
     except Exception as e:
-        raise SystemExit(
-            f"Decode failed: {e}\n"
-            f"Try running with the same Python version used to build the file "
-            f"(current = {sys.version.split()[0]})."
-        )
+        raise SystemExit(f"Decode failed: {e} (Py {sys.version.split()[0]})")
 
     print("[*] Unmarshalling ...")
     try:
@@ -136,54 +223,38 @@ def main():
     except Exception as e:
         raise SystemExit(
             f"marshal.loads failed: {e}\n"
-            f"marshal is Python-version specific. "
             f"Use the same Python version as the original file."
         )
 
-    print(f"[*] Searching for {OLD_NAME!r} in code constants ...")
+    if dump_only:
+        print("[*] All strings / bytes inside payload:\n")
+        dump_strings(code)
+        return
+
+    print("[*] Applying replacements ...")
     log = []
-    new_code, changed = replace_in_code(code, OLD_NAME, NEW_NAME, log)
+    new_code, changed = replace_in_code(code, log)
 
     if not changed:
-        print("[!] Name not found. Short string/bytes constants follow — "
-              "use these to identify the real spelling:\n")
-        dump_strings(code, maxlen=60)
+        print("[!] Nothing matched. Dumping so you can pick the right keys:\n")
+        dump_strings(code, maxlen=80)
         raise SystemExit("Nothing replaced.")
 
     for line in log:
         print(line)
 
     print("[*] Re-encoding ...")
-    new_raw = marshal.dumps(new_code)
-    new_hex = encode_payload(new_raw)
-
+    new_hex = encode_payload(marshal.dumps(new_code))
     new_text = text[:m.start(1)] + new_hex + text[m.end(1):]
 
     if OUT.exists():
-        bak = OUT.parent / (OUT.name + ".bak")
+        bak = OUT.with_suffix(OUT.suffix + ".bak")
         OUT.replace(bak)
-        print(f"[*] Backed up previous output to {bak}")
+        print(f"[*] Backed up previous output -> {bak}")
 
     OUT.write_text(new_text, encoding="utf-8")
-
     print(f"[+] Done. Saved: {OUT}")
-    print(f"    Old size: {len(text)} bytes")
-    print(f"    New size: {len(new_text)} bytes")
-
-
-# ------------------------------------------------------------------
-# Debug helper
-# ------------------------------------------------------------------
-def dump_strings(code, maxlen=60, depth=0):
-    pad = "  " * depth
-    for c in code.co_consts:
-        if isinstance(c, str) and 0 < len(c) <= maxlen:
-            print(pad + repr(c))
-        elif isinstance(c, bytes) and 0 < len(c) <= maxlen:
-            print(pad + repr(c))
-        elif hasattr(c, "co_consts"):
-            print(pad + f"<code {c.co_name}>")
-            dump_strings(c, maxlen, depth + 1)
+    print(f"    Old size: {len(text)} bytes -> New size: {len(new_text)} bytes")
 
 
 if __name__ == "__main__":
