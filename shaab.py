@@ -13,47 +13,71 @@ SRC = Path("old1_.py")
 OUT = Path("old1_updated.py")
 
 OLD_NAME = "Shaab ji"
-NEW_NAME = "YOUR_NEW_NAME_HERE"   # <-- yahan naya naam daalo
+NEW_NAME = sys.argv[1] if len(sys.argv) > 1 else "YOUR_NEW_NAME_HERE"
 
 
 # ------------------------------------------------------------------
-# 1. Recursively replace string/bytes constants inside code object
+# 1. Recursively replace strings/bytes inside a code object
+#    - substring replacement (not just exact match)
+#    - descends into nested code objects and tuples
 # ------------------------------------------------------------------
 def replace_in_code(code, old, new, log):
-    changed = False
-    new_consts = []
+    old_b, new_b = old.encode(), new.encode()
 
+    def fix_leaf(c):
+        if isinstance(c, str) and old in c:
+            c2 = c.replace(old, new)
+            log.append(f"  [str ] {c!r} -> {c2!r}")
+            return c2, True
+        if isinstance(c, bytes) and old_b in c:
+            c2 = c.replace(old_b, new_b)
+            log.append(f"  [byte] {c!r} -> {c2!r}")
+            return c2, True
+        return c, False
+
+    def fix_const(c):
+        if isinstance(c, (str, bytes)):
+            return fix_leaf(c)
+
+        if isinstance(c, tuple):
+            items, any_ch = [], False
+            for it in c:
+                if isinstance(it, (str, bytes)):
+                    it2, ch = fix_leaf(it)
+                    any_ch = any_ch or ch
+                    items.append(it2)
+                else:
+                    items.append(it)
+            return (tuple(items), True) if any_ch else (c, False)
+
+        if hasattr(c, "co_consts"):
+            return replace_in_code(c, old, new, log)
+
+        return c, False
+
+    new_consts, changed_any = [], False
     for c in code.co_consts:
-        # string match
-        if isinstance(c, str) and c == old:
-            log.append(f"  [str ] {old!r} -> {new!r}")
-            c = new
-            changed = True
+        c2, ch = fix_const(c)
+        changed_any = changed_any or ch
+        new_consts.append(c2)
 
-        # bytes match
-        elif isinstance(c, bytes) and c == old.encode():
-            log.append(f"  [byte] {old!r} -> {new!r}")
-            c = new.encode()
-            changed = True
-
-        # nested code object -> recurse
-        elif hasattr(c, "co_consts"):
-            c2, ch = replace_in_code(c, old, new, log)
-            if ch:
-                c = c2
-                changed = True
-
-        new_consts.append(c)
-
-    if changed:
-        return code.replace(co_consts=tuple(new_consts)), True
+    if changed_any:
+        try:
+            return code.replace(co_consts=tuple(new_consts)), True
+        except Exception as e:
+            raise SystemExit(
+                f"Failed to rebuild code object: {e}\n"
+                f"Python {sys.version.split()[0]} may be too old (need 3.8+)."
+            )
     return code, False
 
 
 # ------------------------------------------------------------------
 # 2. Extract the encoded payload from the source text
 # ------------------------------------------------------------------
-PAYLOAD_RE = re.compile(r"exec\(\(_\)\(b'([0-9A-Fa-f]+)'\)\)")
+PAYLOAD_RE = re.compile(
+    r"exec\s*\(\s*\(\s*_\s*\)\s*\(\s*b['\"]([0-9A-Fa-f]+)['\"]\s*\)\s*\)"
+)
 
 
 def extract_payload(text):
@@ -64,7 +88,7 @@ def extract_payload(text):
 
 
 # ------------------------------------------------------------------
-# 3. Decode / encode helpers (matches the loader exactly)
+# 3. Decode / encode helpers (matches the loader)
 # ------------------------------------------------------------------
 def decode_payload(hex_str):
     # loader does: zlib.decompress(base64.b16decode(hex[::-1]))
@@ -72,7 +96,7 @@ def decode_payload(hex_str):
 
 
 def encode_payload(raw):
-    # reverse of above
+    # inverse of the above
     return base64.b16encode(zlib.compress(raw))[::-1].decode()
 
 
@@ -84,7 +108,10 @@ def main():
         raise SystemExit(f"File not found: {SRC}")
 
     if NEW_NAME == "YOUR_NEW_NAME_HERE":
-        raise SystemExit("Please set NEW_NAME to the name you want.")
+        raise SystemExit(
+            "Set NEW_NAME in the script, or pass it on the command line.\n"
+            f"Usage: python {Path(sys.argv[0]).name} 'New Name'"
+        )
 
     print(f"[*] Reading {SRC} ...")
     text = SRC.read_text(encoding="utf-8")
@@ -118,9 +145,9 @@ def main():
     new_code, changed = replace_in_code(code, OLD_NAME, NEW_NAME, log)
 
     if not changed:
-        print("[!] Exact name not found. Showing all short strings "
-              "to help you find the real spelling:\n")
-        dump_strings(code, maxlen=40)
+        print("[!] Name not found. Short string/bytes constants follow — "
+              "use these to identify the real spelling:\n")
+        dump_strings(code, maxlen=60)
         raise SystemExit("Nothing replaced.")
 
     for line in log:
@@ -131,6 +158,12 @@ def main():
     new_hex = encode_payload(new_raw)
 
     new_text = text[:m.start(1)] + new_hex + text[m.end(1):]
+
+    if OUT.exists():
+        bak = OUT.parent / (OUT.name + ".bak")
+        OUT.replace(bak)
+        print(f"[*] Backed up previous output to {bak}")
+
     OUT.write_text(new_text, encoding="utf-8")
 
     print(f"[+] Done. Saved: {OUT}")
@@ -139,14 +172,17 @@ def main():
 
 
 # ------------------------------------------------------------------
-# Debug helper: print every string constant (for when name isn't found)
+# Debug helper
 # ------------------------------------------------------------------
-def dump_strings(code, maxlen=40, depth=0):
+def dump_strings(code, maxlen=60, depth=0):
+    pad = "  " * depth
     for c in code.co_consts:
         if isinstance(c, str) and 0 < len(c) <= maxlen:
-            print("  " * depth + repr(c))
+            print(pad + repr(c))
+        elif isinstance(c, bytes) and 0 < len(c) <= maxlen:
+            print(pad + repr(c))
         elif hasattr(c, "co_consts"):
-            print("  " * depth + f"<code {c.co_name}>")
+            print(pad + f"<code {c.co_name}>")
             dump_strings(c, maxlen, depth + 1)
 
 
